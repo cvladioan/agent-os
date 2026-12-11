@@ -12,7 +12,8 @@ dependencies = ["jsonschema>=4.20"]
 
 [project.optional-dependencies]
 anthropic = ["anthropic>=0.40"]
-dev = ["pytest>=8"]
+mcp = ["mcp>=1.10"]
+dev = ["pytest>=8", "mcp>=1.10"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentos"]

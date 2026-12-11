@@ -111,7 +111,8 @@ def build(kernel: Kernel) -> dict[str, Any]:
         kernel.store.bind("/obj/tickets/index", kernel.store.put("index", {"titles": index["titles"] + [title]}))
         return {"key": f"{project}-{len(tickets)}"}
 
-    kernel.mount("/tools/mail", mail)
+    # What the mailbox fetches is untrusted; sending is high-impact.
+    kernel.mount("/tools/mail", mail, taint={"fetch": ["email"]}, high_impact=["send"])
     kernel.mount("/tools/jira", jira)
     kernel.store.bind("/obj/tickets/index", kernel.store.put("index", {"titles": ["Login page shows a 500 error since this morning"]}))
 

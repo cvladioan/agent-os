@@ -19,6 +19,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import jsonschema
 
+from .approval import Approver, Decision, DenyAll, Request
 from .budget import Account, Budget, BudgetExceeded
 from .caps import Capability, CapTable
 from .channels import CLOSED, Channel
@@ -78,6 +79,8 @@ class Process:
     term: bool = False
     running: threading.Event = field(default_factory=threading.Event)  # cleared while STOPped
     steers: collections.deque = field(default_factory=collections.deque)
+    taint: set[str] = field(default_factory=set)  # labels of untrusted data in this context
+    recorded_decisions: list[Decision] | None = None  # set during replay: the approver is not asked again
     context: list[Message] = field(default_factory=list)
     result: Result | None = None
     done: threading.Event = field(default_factory=threading.Event)
@@ -101,21 +104,42 @@ class Kernel:
         self.caps = CapTable()
         self.mounts: dict[str, Driver] = {}
         self.channels: dict[str, Channel] = {}
+        self.tool_taint: dict[str, frozenset[str]] = {}  # tool path -> labels on its output
+        self.high_impact: set[str] = set()  # tool paths that tainted processes need approval for
+        self.approver: Approver = DenyAll()
         self._register_core_syscalls()
 
     # ------------------------------------------------------------------ setup
     def register_model(self, name: str, model: Model) -> None:
         self.models[name] = model
 
-    def mount(self, prefix: str, driver: Driver) -> None:
-        """Mount a driver; its tools appear at `<prefix>/<tool>`."""
+    def mount(
+        self, prefix: str, driver: Driver, *, taint: Sequence[str] | Mapping[str, Sequence[str]] = (),
+        high_impact: Sequence[str] = (),
+    ) -> None:
+        """Mount a driver; its tools appear at `<prefix>/<tool>`.
+
+        `taint` labels what the driver returns as untrusted: a list applies to
+        every tool (["web"] for a browser), a mapping to named tools
+        ({"fetch": ["email"]} for a mailbox). `high_impact` names tools that a
+        tainted process may only call with approval."""
         prefix = "/" + prefix.strip("/")
         if prefix in self.mounts:
             raise ValueError(f"{prefix} already mounted")
-        for t in driver.tools():
-            tool_name(f"{prefix}/{t.name}")  # fail early on unrepresentable names
+        names = {t.name for t in driver.tools()}
+        for n in names:
+            tool_name(f"{prefix}/{n}")  # fail early on unrepresentable names
+        per_tool = dict(taint) if isinstance(taint, Mapping) else {n: taint for n in names}
+        unknown = (set(high_impact) | set(per_tool)) - names
+        if unknown:
+            raise ValueError(f"unknown tools: {sorted(unknown)}")
         self.mounts[prefix] = driver
-        self.store.log("mount", None, prefix=prefix, tools=[t.name for t in driver.tools()])
+        for n, labels in per_tool.items():
+            if labels:
+                self.tool_taint[f"{prefix}/{n}"] = frozenset(labels)
+        self.high_impact |= {f"{prefix}/{n}" for n in high_impact}
+        self.store.log("mount", None, prefix=prefix, tools=sorted(names),
+                       taint={n: sorted(v) for n, v in per_tool.items() if v}, high_impact=sorted(high_impact))
 
     def mint(self, rights: Any, pattern: str, **kw: Any) -> Capability:
         """Host-only: create a root capability to hand to a process at spawn."""
@@ -230,6 +254,12 @@ class Kernel:
             {"type": "object", "properties": {}, "additionalProperties": False},
             lambda proc, args: proc.account.snapshot() if proc.account else {}))
         self.register_syscall(Syscall(
+            "escalate", "Ask a human (or policy) for a capability you lack. Blocks until they decide.",
+            {"type": "object", "properties": {"right": {"enum": ["read", "write", "call", "spawn"]},
+                                              "path": obj_path, "reason": {"type": "string"}},
+             "required": ["right", "path", "reason"], "additionalProperties": False},
+            self._sys_escalate))
+        self.register_syscall(Syscall(
             "caps", "List the capabilities you hold.",
             {"type": "object", "properties": {}, "additionalProperties": False},
             self._sys_caps))
@@ -244,7 +274,9 @@ class Kernel:
         parent: int | None = None,
         model: Model | None = None,
         budget: Budget | None = None,
+        taint: Sequence[str] = (),
         _recorded_tool_results: list[Any] | None = None,
+        _recorded_decisions: list[Decision] | None = None,
     ) -> int:
         """Start a process from a spec (object, hash or path). Returns its pid.
 
@@ -280,6 +312,8 @@ class Kernel:
             pid = next(self._pids)
             proc = Process(pid, parent, spec, spec_hash, input, input_hash, mdl)
             proc.recorded_tool_results = _recorded_tool_results
+            proc.taint = set(taint)
+            proc.recorded_decisions = _recorded_decisions
             proc.running.set()
             if parent_proc is not None and parent_proc.account is not None:
                 parent_proc.account.charge("spawns", 1)
@@ -297,6 +331,7 @@ class Kernel:
         self.store.log(
             "spawn", pid, parent=parent, spec=spec_hash, input=input_hash, model=mdl.name,
             caps=[self.caps.get(c).describe() for c in proc.caps], budget=proc.account.limits.to_dict(),
+            taint=sorted(proc.taint),
         )
         proc.thread = threading.Thread(target=self._run, args=(proc,), name=f"proc-{pid}", daemon=True)
         proc.thread.start()
@@ -454,13 +489,17 @@ class Kernel:
         return views
 
     def _finish(self, proc: Process, result: Result) -> None:
+        taint = frozenset(proc.taint)  # taint flows forward into the result
         if result.obj is None and result.status is Status.OK:
             h = self.store.put(
                 "result",
                 result.value,
-                meta={"pid": proc.pid, "spec": proc.spec_hash, "input": proc.input_hash, "model": proc.model.name},
+                meta={"pid": proc.pid, "spec": proc.spec_hash, "input": proc.input_hash, "model": proc.model.name,
+                      "taint": sorted(taint)},
             )
-            result = Result(result.status, result.value, result.error, h)
+            result = Result(result.status, result.value, result.error, h, taint)
+        else:
+            result = Result(result.status, result.value, result.error, result.obj, taint)
         proc.result = result
         for child in list(proc.children):
             c = self.procs.get(child)
@@ -488,12 +527,13 @@ class Kernel:
             obj = self.store.get(self.store.resolve(path))
         except KeyError:
             raise KernelError(f"no such object: {path}") from None
+        proc.taint |= set(obj.meta.get("taint", ()))
         return {"path": path, "hash": obj.hash, "type": obj.type, "body": obj.body}
 
     def _sys_write(self, proc: Process, args: dict[str, Any]) -> Any:
         path = args["path"]
         self.caps.authorize(proc.caps, "write", path, args.get("body"))
-        h = self.store.put(args.get("type", "doc"), args["body"], meta={"pid": proc.pid})
+        h = self.store.put(args.get("type", "doc"), args["body"], meta={"pid": proc.pid, "taint": sorted(proc.taint)})
         version = self.store.bind(path, h)
         return {"path": path, "hash": h, "version": version}
 
@@ -510,21 +550,37 @@ class Kernel:
             return False
 
     def _sys_call(self, proc: Process, args: dict[str, Any]) -> Any:
-        return self.invoke_tool(proc.caps, args["tool"], args["args"], pid=proc.pid, recorded=proc.recorded_tool_results)
+        out = self.invoke_tool(proc.caps, args["tool"], args["args"], pid=proc.pid,
+                               recorded=proc.recorded_tool_results, taint=frozenset(proc.taint))
+        proc.taint |= set(out["taint"])
+        return {"hash": out["hash"], "result": out["result"]}
 
     def invoke_tool(
         self, held: Sequence[str], path: str, targs: dict[str, Any], *, pid: int | None = None,
-        recorded: list[Any] | None = None,
+        recorded: list[Any] | None = None, taint: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
-        """The one path to a driver: schema check, capability check, log, call, store.
+        """The one path to a driver: schema check, capability check, taint
+        check, log, call, store.
 
         Used by the `call` syscall and by deterministic pipeline stages, which
-        hold capabilities like any process but have no model."""
+        hold capabilities like any process but have no model. `taint` is the
+        caller's: a tainted caller of a high-impact tool needs approval unless
+        its capability was granted for tainted use. The result is labelled with
+        the caller's taint plus the driver's own."""
         driver, tool = self.resolve_tool(path)
         try:
             jsonschema.validate(targs, tool.input_schema)
         except jsonschema.ValidationError as e:
             raise KernelError(f"invalid tool arguments: {e.message}") from None
+        cap = self.caps.authorize(held, "call", path, targs, consume=False)
+        if taint and path in self.high_impact and not cap.allow_tainted:
+            proc = self.procs.get(pid) if pid is not None else None
+            decision = self._escalate(proc, Request(
+                "call", pid, proc.spec.name if proc else None, tuple(sorted(taint)), tool=path, args=targs,
+                reason="tainted context calling a high-impact tool"))
+            if not decision.approved:
+                raise KernelError(f"needs approval: {path} from a tainted context ({', '.join(sorted(taint))}) "
+                                  f"was denied{': ' + decision.reason if decision.reason else ''}")
         cap = self.caps.authorize(held, "call", path, targs)
         self.store.log("call", pid, tool=path, cap=cap.id, args=targs)
         if recorded is not None:
@@ -533,14 +589,49 @@ class Kernel:
             out = recorded.pop(0)
         else:
             out = driver.call(tool.name, targs)
-        h = self.store.put("tool_result", out, meta={"tool": path, "pid": pid})
-        self.store.log("call_result", pid, tool=path, hash=h)
-        return {"hash": h, "result": out}
+        out_taint = frozenset(taint) | self.tool_taint.get(path, frozenset())
+        h = self.store.put("tool_result", out, meta={"tool": path, "pid": pid, "taint": sorted(out_taint)})
+        self.store.log("call_result", pid, tool=path, hash=h, taint=sorted(out_taint))
+        return {"hash": h, "result": out, "taint": out_taint}
+
+    def _escalate(self, proc: Process | None, request: Request) -> Decision:
+        """Hand a request to the approver and block until it decides.
+        A process waiting here can still be terminated."""
+        self.store.log("escalate", request.pid, request=request.to_dict())
+        if proc is not None and proc.recorded_decisions is not None:
+            if not proc.recorded_decisions:
+                raise KernelError("replay diverged: no more recorded decisions")
+            decision = proc.recorded_decisions.pop(0)
+            self.store.log("decision", request.pid, request=request.id, decision=decision.to_dict())
+            return decision
+        ticket = self.approver.submit(request)
+        while True:
+            decision = ticket.wait(0.05)
+            if decision is not None:
+                break
+            if proc is not None and proc.term:
+                raise _Exit(Result(Status.KILLED, error="terminated by signal"))
+        self.store.log("decision", request.pid, request=request.id, decision=decision.to_dict())
+        return decision
+
+    def _sys_escalate(self, proc: Process, args: dict[str, Any]) -> Any:
+        right, path = args["right"], args["path"]
+        decision = self._escalate(proc, Request(
+            "grant", proc.pid, proc.spec.name, tuple(sorted(proc.taint)), right=right, path=path,
+            reason=args.get("reason")))
+        if not decision.approved:
+            return {"granted": False, "reason": decision.reason}
+        cap = self.caps.mint({right}, path, max_calls=decision.max_calls, holder=proc.pid,
+                             allow_tainted=decision.allow_tainted)
+        proc.caps.append(cap.id)
+        proc.tool_views = self._tool_views(proc)
+        self.store.log("grant", proc.pid, cap=cap.describe(), by=decision.by)
+        return {"granted": True, "cap": cap.id, "max_calls": decision.max_calls}
 
     def _sys_send(self, proc: Process, args: dict[str, Any]) -> Any:
         ch = self._chan(args["chan"])
         self.caps.authorize(proc.caps, "write", ch.path, args["msg"])
-        ch.send(args["msg"])
+        ch.send(args["msg"], taint=frozenset(proc.taint))
         return {"ok": True}
 
     def _sys_recv(self, proc: Process, args: dict[str, Any]) -> Any:
@@ -553,12 +644,16 @@ class Kernel:
                 raise _Exit(Result(Status.KILLED, error="terminated by signal"))
             step = 0.05 if deadline is None else max(0.0, min(0.05, deadline - time.monotonic()))
             try:
-                msg = ch.recv(step)
+                item = ch.recv_labeled(step)
                 break
             except TimeoutError:
                 if deadline is not None and time.monotonic() >= deadline:
                     return {"timeout": True}
-        return {"closed": True} if msg is CLOSED else {"msg": msg}
+        if item is CLOSED:
+            return {"closed": True}
+        msg, taint = item
+        proc.taint |= set(taint)
+        return {"msg": msg}
 
     def _sys_spawn(self, proc: Process, args: dict[str, Any]) -> Any:
         spec_path = args["spec"]
@@ -574,8 +669,9 @@ class Kernel:
                     raise KernelError(f"you do not hold {req['cap']}")
                 child_caps.append(self.caps.attenuate(
                     req["cap"], rights=req.get("rights"), pattern=req.get("pattern"), max_calls=req.get("max_calls")))
+            # the child's input comes from this context, so it inherits its taint
             pid = self.spawn(spec, args.get("input"), caps=child_caps, parent=proc.pid,
-                             budget=Budget.from_dict(args.get("budget")))
+                             budget=Budget.from_dict(args.get("budget")), taint=sorted(proc.taint))
         except Exception:
             # the narrowed carriers stay live only while a child depends on them
             for c in child_caps:
@@ -591,7 +687,9 @@ class Kernel:
         while not child.done.wait(0.05):
             if proc.term:  # a blocked wait is interruptible by TERM
                 raise _Exit(Result(Status.KILLED, error="terminated by signal"))
-        return self.wait(pid).to_dict()
+        r = self.wait(pid)
+        proc.taint |= set(r.taint)
+        return r.to_dict()
 
     def _sys_signal(self, proc: Process, args: dict[str, Any]) -> Any:
         if args["pid"] not in proc.children:
@@ -625,7 +723,9 @@ class Kernel:
         tool_results = [self.store.get(e.data["hash"]).body for e in self.store.events(pid=pid, kind="call_result")]
         return self.run(
             spec, input_, caps=caps, model=ReplayModel(self.recorded_replies(pid)),
-            budget=Budget.from_dict(spawn.data.get("budget")), _recorded_tool_results=tool_results,
+            budget=Budget.from_dict(spawn.data.get("budget")), taint=spawn.data.get("taint", ()),
+            _recorded_tool_results=tool_results,
+            _recorded_decisions=[Decision(**e.data["decision"]) for e in self.store.events(pid=pid, kind="decision")],
         )
 
 

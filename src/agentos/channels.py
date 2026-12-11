@@ -52,26 +52,37 @@ class Channel:
             except jsonschema.ValidationError as e:
                 raise KernelError(f"message does not match {self.path} schema: {e.message}") from None
 
-    def send(self, msg: Any, timeout: float | None = None) -> None:
+    def send(self, msg: Any, timeout: float | None = None, taint: frozenset[str] = frozenset()) -> None:
+        """Send a message. `taint` travels with it, so untrusted data stays
+        labelled as it crosses process boundaries."""
         self.validate(msg)
         with self._cv:
             if not self._cv.wait_for(lambda: self._closed or len(self._buf) < self.bound, timeout):
                 raise TimeoutError(f"{self.path} full")
             if self._closed:
                 raise KernelError(f"{self.path} is closed")
-            self._buf.append(msg)
+            self._buf.append((msg, frozenset(taint)))
             self.sent += 1
             self._cv.notify_all()
 
-    def recv(self, timeout: float | None = None) -> Any:
+    def recv_labeled(self, timeout: float | None = None) -> Any:
+        """Like recv, but returns (msg, taint) or CLOSED."""
         with self._cv:
             if not self._cv.wait_for(lambda: self._closed or self._buf, timeout):
                 raise TimeoutError(f"{self.path} empty")
             if self._buf:
-                msg = self._buf.popleft()
+                item = self._buf.popleft()
                 self._cv.notify_all()
-                return msg
+                return item
             return CLOSED
+
+    def recv(self, timeout: float | None = None) -> Any:
+        item = self.recv_labeled(timeout)
+        return CLOSED if item is CLOSED else item[0]
+
+    def labeled(self):
+        while (item := self.recv_labeled()) is not CLOSED:
+            yield item
 
     def close(self) -> None:
         with self._cv:

@@ -38,6 +38,7 @@ class PipelineResult:
     outputs: list[Any]
     branches: list[list[Any]] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
+    taints: list[frozenset[str]] = field(default_factory=list)  # parallel to outputs
 
     @property
     def ok(self) -> bool:
@@ -75,28 +76,32 @@ class Stage:
     def out_schema(self, in_schema: dict[str, Any] | None) -> dict[str, Any] | None:
         return in_schema
 
-    def process(self, ctx: _Ctx, item: Any, emit: Callable[[Any], None]) -> None:
+    def process(self, ctx: _Ctx, item: Any, emit: Callable[..., None], taint: frozenset[str]) -> None:
+        """Handle one item. `emit(msg, extra_taint=...)` sends downstream; the
+        item's own taint is always carried forward."""
         raise NotImplementedError
 
-    def finish(self, ctx: _Ctx, emit: Callable[[Any], None]) -> None:
+    def finish(self, ctx: _Ctx, emit: Callable[..., None]) -> None:
         """Called once after the input is exhausted."""
 
     def start(self, ctx: _Ctx, inp: Channel | None, out: Channel) -> None:
-        def emit(msg: Any) -> None:
-            try:
-                out.send(msg)
-            except KernelError as e:  # schema mismatch at the boundary
-                ctx.error(self.name, msg, str(e))
+        def emitter(base: frozenset[str]) -> Callable[..., None]:
+            def emit(msg: Any, extra_taint: Iterable[str] = ()) -> None:
+                try:
+                    out.send(msg, taint=base | frozenset(extra_taint))
+                except KernelError as e:  # schema mismatch at the boundary
+                    ctx.error(self.name, msg, str(e))
+            return emit
 
         def run() -> None:
             try:
-                items: Iterable[Any] = inp if inp is not None else [None]
-                for item in items:
+                items: Iterable[Any] = inp.labeled() if inp is not None else [(None, frozenset())]
+                for item, taint in items:
                     try:
-                        self.process(ctx, item, emit)
+                        self.process(ctx, item, emitter(taint), taint)
                     except Exception as e:  # one bad item never stops the stream
                         ctx.error(self.name, item, f"{type(e).__name__}: {e}")
-                self.finish(ctx, emit)
+                self.finish(ctx, emitter(frozenset()))
             finally:
                 out.close()
 
@@ -124,8 +129,12 @@ class Pipeline:
         assert inp is not None
         return inp
 
-    def run(self, kernel: Kernel, input: Iterable[Any] | None = None, *, bound: int = 16, timeout: float | None = None) -> PipelineResult:
-        """Run to completion. `input`, if given, is fed in as the first stream."""
+    def run(
+        self, kernel: Kernel, input: Iterable[Any] | None = None, *, bound: int = 16, timeout: float | None = None,
+        input_taint: Iterable[str] = (),
+    ) -> PipelineResult:
+        """Run to completion. `input`, if given, is fed in as the first stream,
+        labelled with `input_taint` (e.g. ["web"] for scraped pages)."""
         ctx = _Ctx(kernel, next(_pipe_ids), bound)
         kernel.store.log("pipeline", None, pipe=ctx.pipe_id, stages=[s.name for s in self.stages])
         first: Channel | None = None
@@ -136,16 +145,16 @@ class Pipeline:
             def feed() -> None:
                 try:
                     for i in items:
-                        first.send(i)
+                        first.send(i, taint=frozenset(input_taint))
                 finally:
                     first.close()
 
             ctx.thread("input", feed)
         out = self._start(ctx, first)
-        outputs = list(out)
+        labeled = list(out.labeled())
         for t in list(ctx.threads):
             t.join(timeout)
-        return PipelineResult(outputs, ctx.branch_outputs, ctx.errors)
+        return PipelineResult([m for m, _ in labeled], ctx.branch_outputs, ctx.errors, [t for _, t in labeled])
 
 
 # --------------------------------------------------------------------- stages
@@ -154,18 +163,18 @@ class source(Stage):
 
     name = "source"
 
-    def __init__(self, items: Iterable[Any], schema: dict[str, Any] | None = None):
-        self.items, self.schema = list(items), schema
+    def __init__(self, items: Iterable[Any], schema: dict[str, Any] | None = None, taint: Iterable[str] = ()):
+        self.items, self.schema, self.taint = list(items), schema, frozenset(taint)
 
     def out_schema(self, in_schema):
         return self.schema
 
-    def process(self, ctx, item, emit):
+    def process(self, ctx, item, emit, taint):
         pass
 
     def finish(self, ctx, emit):
         for i in self.items:
-            emit(i)
+            emit(i, self.taint)
 
 
 class each(Stage):
@@ -180,12 +189,12 @@ class each(Stage):
         spec = self.spec if isinstance(self.spec, Spec) else None
         return spec.output_schema if spec is not None else None
 
-    def process(self, ctx, item, emit):
+    def process(self, ctx, item, emit, taint):
         k = ctx.kernel
-        pid = k.spawn(self.spec, item, caps=self.caps)
+        pid = k.spawn(self.spec, item, caps=self.caps, taint=sorted(taint))
         r = k.wait(pid)
         if r.ok:
-            emit(r.value)
+            emit(r.value, r.taint)
         else:
             ctx.error(self.name, item, f"pid {pid} {r.status.value}: {r.error}")
 
@@ -199,7 +208,7 @@ class map(Stage):  # noqa: A001 - deliberate shell-style name
     def out_schema(self, in_schema):
         return self.schema
 
-    def process(self, ctx, item, emit):
+    def process(self, ctx, item, emit, taint):
         emit(self.fn(item))
 
 
@@ -228,7 +237,7 @@ class filter(Stage):  # noqa: A001
         # filtering removes nulls in practice, but keep the upstream type
         return in_schema
 
-    def process(self, ctx, item, emit):
+    def process(self, ctx, item, emit, taint):
         if item is not None and self.pred(item):
             emit(item)
 
@@ -253,9 +262,10 @@ class call(Stage):
     def out_schema(self, in_schema):
         return self.schema
 
-    def process(self, ctx, item, emit):
-        res = ctx.kernel.invoke_tool(self.caps, self.tool, self.args(item))["result"]
-        emit(self.output(item, res) if self.output else res)
+    def process(self, ctx, item, emit, taint):
+        out = ctx.kernel.invoke_tool(self.caps, self.tool, self.args(item), taint=taint)
+        res = out["result"]
+        emit(self.output(item, res) if self.output else res, out["taint"])
 
 
 class call_source(Stage):
@@ -269,13 +279,14 @@ class call_source(Stage):
     def out_schema(self, in_schema):
         return self.schema
 
-    def process(self, ctx, item, emit):
+    def process(self, ctx, item, emit, taint):
         pass
 
     def finish(self, ctx, emit):
-        res = ctx.kernel.invoke_tool(self.caps, self.tool, self.args)["result"]
+        out = ctx.kernel.invoke_tool(self.caps, self.tool, self.args)
+        res = out["result"]
         for x in res if isinstance(res, list) else [res]:
-            emit(x)
+            emit(x, out["taint"])
 
 
 class tee(Stage):
@@ -294,15 +305,15 @@ class tee(Stage):
             bout = br._start(ctx, bin_)
             sink: list[Any] = []
             ctx.branch_outputs.append(sink)
-            ctx.thread("tee-sink", lambda bout=bout, sink=sink: sink.extend(bout))
+            ctx.thread("tee-sink", lambda bout=bout, sink=sink: sink.extend(bout))  # values only
             ins.append(bin_)
 
         def run() -> None:
             try:
-                for item in inp if inp is not None else []:
+                for item, taint in inp.labeled() if inp is not None else []:
                     for b in ins:
-                        b.send(item)
-                    out.send(item)
+                        b.send(item, taint=taint)
+                    out.send(item, taint=taint)
             except Exception as e:
                 ctx.error(self.name, None, f"{type(e).__name__}: {e}")
             finally:

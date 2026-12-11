@@ -27,8 +27,8 @@ checks, executes and logs them.
 | 1 | Kernel skeleton: object store + event log on SQLite, spawn / wait / exit, process loop, replay | done |
 | 2 | Syscall boundary and capabilities, tool drivers (Python functions, MCP servers) under `/tools` | done |
 | 3 | Typed channels and the pipe DSL (`each`, `filter`, `tee`) | done |
-| 4 | Budgets, signals, supervisors | next |
-| 5 | Taint tracking and escalation | planned |
+| 4 | Budgets, signals, supervisors | done |
+| 5 | Taint tracking and escalation | next |
 | 6 | Pager | planned |
 | 7 | Planner-as-shell | planned |
 | 8 | Distribution (A2A, signed capabilities) | planned |
@@ -114,6 +114,35 @@ result = inbox.run(kernel)   # result.outputs, result.branches, result.errors
 - Full runnable version of the design doc's example, including a prompt-injection email:
   `python examples/support_inbox.py`.
 
+## Budgets, signals, supervisors
+
+```python
+from agentos import Budget, Child, Supervisor
+
+pid = kernel.spawn(spec, input, caps=[cap], budget=Budget(tokens=50_000, tool_calls=40, wall_seconds=120, max_depth=2))
+kernel.signal(pid, "STEER", "Focus on the login bug first.")   # also TERM, STOP, CONT
+
+report = Supervisor(
+    kernel,
+    [Child("watcher", watcher_spec, caps=[cap], budget=Budget(tokens=20_000))],
+    strategy="one_for_one", max_restarts=3, window=60, backoff=1.0,
+    on_give_up=page_a_human,
+).run()
+report.status      # "ok", or "needs_human" after too many restarts
+report.escalation  # why it gave up and the last failure
+```
+
+- Budgets meter tokens (from model usage), tool calls, spawns, wall time and spawn depth.
+  A child's budget is carved out of what its parent has left, and every unit a child spends
+  is charged to all its ancestors, so a fork bomb or a runaway loop exhausts the subtree.
+  Exceeding any limit ends the process with status `budget_exceeded`.
+- Signals are delivered between turns, never mid-call: `TERM` (status `killed`; blocked
+  `wait`/`recv` calls are interruptible), `STOP`/`CONT`, `STEER(msg)`. Processes can signal
+  their own children with the `signal` syscall and inspect their allowance with `budget`.
+- When a process exits, its still-running children are terminated.
+- `Supervisor` is userland: OTP-style `permanent`/`transient`/`temporary` children,
+  `one_for_one`/`one_for_all`, restart intensity limits, exponential backoff, escalation.
+
 ## Layout
 
 ```
@@ -127,6 +156,8 @@ src/agentos/
   kernel.py   process table, process loop, syscalls, capability checks, replay
   channels.py typed, bounded channels
   pipe.py     pipeline DSL: source, call_source, each, map, filter, call, tee
+  budget.py   inherited budget accounts (tokens, tool calls, spawns, wall time, depth)
+  supervisor.py  OTP-style supervisors
 ```
 
 ## Invariants (enforced as phases land)

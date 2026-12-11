@@ -25,8 +25,8 @@ checks, executes and logs them.
 | Phase | Scope | State |
 |-------|-------|-------|
 | 1 | Kernel skeleton: object store + event log on SQLite, spawn / wait / exit, process loop, replay | done |
-| 2 | Syscall boundary and capabilities, tool drivers under `/tools` | next |
-| 3 | Typed channels and the pipe DSL (`each`, `filter`, `tee`) | planned |
+| 2 | Syscall boundary and capabilities, tool drivers (Python functions, MCP servers) under `/tools` | done |
+| 3 | Typed channels and the pipe DSL (`each`, `filter`, `tee`) | next |
 | 4 | Budgets, signals, supervisors | planned |
 | 5 | Taint tracking and escalation | planned |
 | 6 | Pager | planned |
@@ -54,6 +54,38 @@ result = kernel.wait(pid)      # Result(status=ok, value={...}, obj=<content has
 kernel.replay(pid)             # re-runs from the log with recorded model replies
 ```
 
+## Capabilities and drivers
+
+```python
+from agentos import FunctionDriver, MCPDriver
+
+jira = FunctionDriver()
+
+@jira.tool
+def create(project: str, title: str) -> dict:
+    """Create a ticket."""
+    ...
+
+kernel.mount("/tools/jira", jira)
+kernel.mount("/tools/gh", MCPDriver("npx", ["-y", "some-github-mcp-server"]))
+
+# Only project SUP, at most 20 tickets, nothing else.
+cap = kernel.mint({"call"}, "/tools/jira/create", max_calls=20,
+                  args_schema={"properties": {"project": {"const": "SUP"}}})
+kernel.spawn(spec, input, caps=[cap])
+```
+
+- A process sees, as tools, only the mounted tools it holds a `call` capability for
+  (`/tools/jira/create` appears as `tools__jira__create`). Everything else does not exist for it.
+- Every effect goes through a syscall (`read`, `write`, `list`, `call`, `spawn`, `wait`, `caps`, `exit`),
+  which is schema-validated, capability-checked, metered and logged.
+- Capabilities are random-token ids held by the kernel. `spawn` can pass a narrowed copy
+  (fewer rights, a sub-pattern, a smaller quota, extra argument caveats), never a wider one.
+  Quotas are shared with ancestors, revocation cascades to descendants, and a process's
+  capabilities are revoked when it exits (so a child's authority never outlives its parent's).
+- Patterns: `*` matches one path segment, a trailing `**` matches any remainder.
+- Replay substitutes recorded tool results, so replaying a run never re-invokes a driver.
+
 ## Layout
 
 ```
@@ -62,7 +94,9 @@ src/agentos/
   store.py    content-addressed objects, versioned namespace, append-only event log (SQLite)
   spec.py     Spec: the executable format (system prompt, model, output schema, tools)
   models.py   Model protocol; ScriptedModel, ReplayModel, AnthropicModel
-  kernel.py   process table, process loop, syscall dispatch, exit validation, replay
+  caps.py     capability table: mint, attenuate, authorize, revoke; path patterns
+  drivers.py  Driver protocol; FunctionDriver, MCPDriver (stdio)
+  kernel.py   process table, process loop, syscalls, capability checks, replay
 ```
 
 ## Invariants (enforced as phases land)

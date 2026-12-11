@@ -46,6 +46,18 @@ class ScriptedModel:
         return nxt(messages) if callable(nxt) else nxt
 
 
+class FunctionModel:
+    """A stateless model backed by a Python function of (system, messages).
+    Safe to share between concurrent processes; handy for tests and mocks."""
+
+    def __init__(self, fn: Callable[[str, Sequence[Message]], ModelReply], name: str = "function"):
+        self._fn = fn
+        self.name = name
+
+    def complete(self, system: str, messages: Sequence[Message], tools: Sequence[ToolDef]) -> ModelReply:
+        return self._fn(system, messages)
+
+
 class ReplayModel:
     """Replays the model replies recorded in the event log, in order."""
 

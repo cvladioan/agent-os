@@ -18,6 +18,7 @@ from typing import Any, Callable, Mapping, Sequence
 import jsonschema
 
 from .caps import Capability, CapTable
+from .channels import CLOSED, Channel
 from .drivers import Driver
 from .models import Model, ReplayModel, ToolDef
 from .spec import Spec
@@ -86,6 +87,7 @@ class Kernel:
         self.syscalls: dict[str, Syscall] = {}
         self.caps = CapTable()
         self.mounts: dict[str, Driver] = {}
+        self.channels: dict[str, Channel] = {}
         self._register_core_syscalls()
 
     # ------------------------------------------------------------------ setup
@@ -113,6 +115,23 @@ class Kernel:
         revoked = self.caps.revoke(cid)
         self.store.log("revoke", None, caps=revoked)
         return revoked
+
+    def channel(self, name: str | None = None, schema: dict[str, Any] | None = None, bound: int = 16) -> Channel:
+        """Create a typed, bounded channel at /chan/<name>."""
+        with self._lock:
+            name = name or f"c{len(self.channels) + 1}"
+            if name in self.channels:
+                raise ValueError(f"/chan/{name} exists")
+            ch = Channel(name, schema, bound)
+            self.channels[name] = ch
+        self.store.log("channel", None, path=ch.path, schema=schema, bound=bound)
+        return ch
+
+    def _chan(self, path: str) -> Channel:
+        prefix, _, name = path.rpartition("/")
+        if prefix != "/chan" or name not in self.channels:
+            raise KernelError(f"no such channel: {path}")
+        return self.channels[name]
 
     def resolve_tool(self, path: str) -> tuple[Driver, ToolDef]:
         prefix, _, name = path.rpartition("/")
@@ -174,6 +193,16 @@ class Kernel:
             {"type": "object", "properties": {"pid": {"type": "integer"}}, "required": ["pid"], "additionalProperties": False},
             self._sys_wait))
         self.register_syscall(Syscall(
+            "send", "Send a message on a channel, e.g. /chan/tickets. It must match the channel's schema.",
+            {"type": "object", "properties": {"chan": obj_path, "msg": {}}, "required": ["chan", "msg"],
+             "additionalProperties": False},
+            self._sys_send))
+        self.register_syscall(Syscall(
+            "recv", "Receive the next message from a channel. Returns {closed: true} when it is closed and empty.",
+            {"type": "object", "properties": {"chan": obj_path, "timeout": {"type": "number", "minimum": 0}},
+             "required": ["chan"], "additionalProperties": False},
+            self._sys_recv))
+        self.register_syscall(Syscall(
             "caps", "List the capabilities you hold.",
             {"type": "object", "properties": {}, "additionalProperties": False},
             self._sys_caps))
@@ -196,6 +225,11 @@ class Kernel:
         and everything it held is revoked when it exits."""
         if isinstance(spec, str):
             spec = Spec.load(self.store, spec)
+        if spec.input_schema is not None:
+            try:
+                jsonschema.validate(input, spec.input_schema)
+            except jsonschema.ValidationError as e:
+                raise KernelError(f"input does not match {spec.name} input schema: {e.message}") from None
         spec_hash = self.store.put("spec", spec.to_body())
         input_hash = self.store.put("input", input)
         mdl = model or self.models.get(spec.model)
@@ -371,23 +405,47 @@ class Kernel:
             return False
 
     def _sys_call(self, proc: Process, args: dict[str, Any]) -> Any:
-        path, targs = args["tool"], args["args"]
+        return self.invoke_tool(proc.caps, args["tool"], args["args"], pid=proc.pid, recorded=proc.recorded_tool_results)
+
+    def invoke_tool(
+        self, held: Sequence[str], path: str, targs: dict[str, Any], *, pid: int | None = None,
+        recorded: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """The one path to a driver: schema check, capability check, log, call, store.
+
+        Used by the `call` syscall and by deterministic pipeline stages, which
+        hold capabilities like any process but have no model."""
         driver, tool = self.resolve_tool(path)
         try:
             jsonschema.validate(targs, tool.input_schema)
         except jsonschema.ValidationError as e:
             raise KernelError(f"invalid tool arguments: {e.message}") from None
-        cap = self.caps.authorize(proc.caps, "call", path, targs)
-        self.store.log("call", proc.pid, tool=path, cap=cap.id, args=targs)
-        if proc.recorded_tool_results is not None:
-            if not proc.recorded_tool_results:
+        cap = self.caps.authorize(held, "call", path, targs)
+        self.store.log("call", pid, tool=path, cap=cap.id, args=targs)
+        if recorded is not None:
+            if not recorded:
                 raise KernelError("replay diverged: no more recorded tool results")
-            out = proc.recorded_tool_results.pop(0)
+            out = recorded.pop(0)
         else:
             out = driver.call(tool.name, targs)
-        h = self.store.put("tool_result", out, meta={"tool": path, "pid": proc.pid})
-        self.store.log("call_result", proc.pid, tool=path, hash=h)
+        h = self.store.put("tool_result", out, meta={"tool": path, "pid": pid})
+        self.store.log("call_result", pid, tool=path, hash=h)
         return {"hash": h, "result": out}
+
+    def _sys_send(self, proc: Process, args: dict[str, Any]) -> Any:
+        ch = self._chan(args["chan"])
+        self.caps.authorize(proc.caps, "write", ch.path, args["msg"])
+        ch.send(args["msg"])
+        return {"ok": True}
+
+    def _sys_recv(self, proc: Process, args: dict[str, Any]) -> Any:
+        ch = self._chan(args["chan"])
+        self.caps.authorize(proc.caps, "read", ch.path)
+        try:
+            msg = ch.recv(args.get("timeout"))
+        except TimeoutError:
+            return {"timeout": True}
+        return {"closed": True} if msg is CLOSED else {"msg": msg}
 
     def _sys_spawn(self, proc: Process, args: dict[str, Any]) -> Any:
         spec_path = args["spec"]

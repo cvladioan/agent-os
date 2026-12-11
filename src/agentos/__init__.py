@@ -3,13 +3,25 @@
 from .caps import Capability, CapTable, covers, match
 from .drivers import Driver, FunctionDriver, MCPDriver
 from .kernel import Kernel, Process, Syscall, tool_name
-from .models import AnthropicModel, Model, ReplayModel, ScriptedModel, ToolDef, exit_tool_reply
+from .channels import CLOSED, Channel
+from .models import AnthropicModel, FunctionModel, Model, ReplayModel, ScriptedModel, ToolDef, exit_tool_reply
+from .pipe import Pipeline, PipelineResult, call, call_source, each, source, tee
 from .spec import Spec
 from .store import Store
 from .types import KernelError, Message, ModelReply, Result, Status, ToolCall
 
 __all__ = [
+    "CLOSED",
     "CapTable",
+    "Channel",
+    "FunctionModel",
+    "Pipeline",
+    "PipelineResult",
+    "call",
+    "call_source",
+    "each",
+    "source",
+    "tee",
     "Capability",
     "Driver",
     "FunctionDriver",

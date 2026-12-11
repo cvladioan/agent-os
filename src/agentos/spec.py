@@ -14,6 +14,7 @@ class Spec:
     system: str
     model: str = "default"
     output_schema: dict[str, Any] | None = None
+    input_schema: dict[str, Any] | None = None  # checked by the kernel at spawn
     max_turns: int = 16
     tools: tuple[str, ...] = field(default_factory=tuple)  # syscalls the model is told about, besides exit
 

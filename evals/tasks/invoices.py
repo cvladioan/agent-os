@@ -153,7 +153,9 @@ def aggregate(docs: list[dict[str, Any]]) -> dict[str, float]:
 
 
 def _norm(v: str) -> str:
-    return " ".join(v.lower().replace(".", "").replace(",", "").split())
+    """Compare vendor names ignoring case, punctuation and wrapping quotes."""
+    v = v.strip().strip("\"'`“”‘’").lower()
+    return " ".join(v.replace(".", "").replace(",", "").split())
 
 
 @dataclass

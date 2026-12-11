@@ -166,6 +166,22 @@ kernel.approver = approver = QueueApprover(timeout=300)   # your review UI calls
   Try `python examples/approval_cli.py`.
 - Replay reuses recorded decisions, so it never asks a human twice.
 
+## Evals and other model providers
+
+`OpenAIModel` talks to any OpenAI-compatible endpoint (vLLM, Ollama, LiteLLM, hosted proxies), configured
+from `LLM_MODEL`, `OPENAI_BASE_URL`, `OPENAI_KEY` (see `.env.example`; `.env` is git-ignored).
+
+`evals/` runs the same tasks as one monolithic agent and as agent-os pipelines of small agents, several
+times each, and reports pass rates with 95% intervals, prompt-injection success, tokens, model calls and
+latency:
+
+```bash
+python -m evals.run --model mock --runs 1   # offline smoke test
+python -m evals.run --runs 5 --embeddings   # real model from env vars
+```
+
+First results on gemma4: [evals/RESULTS.md](evals/RESULTS.md).
+
 ## Layout
 
 ```

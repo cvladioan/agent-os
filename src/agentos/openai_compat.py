@@ -13,6 +13,7 @@ dependency. Configuration comes from the environment (or keyword arguments):
                          prompt and parse a JSON tool call from the reply, for
                          servers without function calling
     LLM_TEMPERATURE, LLM_MAX_TOKENS, LLM_TIMEOUT
+    LLM_USER_AGENT       defaults to agentos/0.1 (some CDNs block urllib's default)
 
 The key is only ever placed in the Authorization header. It is never logged,
 stored in the event log, or included in error messages.
@@ -68,7 +69,8 @@ class _Http:
     def _request(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
         url = self.base_url + path.lstrip("/")
         data = json.dumps(body).encode() if body is not None else None
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "User-Agent": _env("LLM_USER_AGENT", default="agentos/0.1")}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
         last: Exception | None = None

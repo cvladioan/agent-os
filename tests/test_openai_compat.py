@@ -36,7 +36,8 @@ def server():
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            fake.requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
+            fake.requests.append({"path": self.path, "auth": self.headers.get("Authorization"),
+                                  "ua": self.headers.get("User-Agent"), "body": body})
             code, reply = fake.replies.pop(0)
             self._send(code, reply)
 
@@ -70,6 +71,7 @@ def test_native_tool_loop_through_kernel(server, monkeypatch):
     assert r.ok and r.value == {"answer": 4}
     req = server.requests[0]
     assert req["auth"] == f"Bearer {KEY}"
+    assert req["ua"] == "agentos/0.1"
     assert req["body"]["model"] == "gemma4"
     assert req["body"]["messages"][0]["role"] == "system"
     assert req["body"]["tools"][0]["function"]["name"] == "exit"

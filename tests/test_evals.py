@@ -41,3 +41,10 @@ def test_wilson():
     lo, hi = wilson(5, 10)
     assert 0.2 < lo < 0.5 < hi < 0.8
     assert wilson(0, 0) == (0.0, 0.0)
+
+
+def test_invoice_grader_ignores_wrapping_quotes():
+    from evals.tasks.invoices import Trace
+
+    got = {'"Nordbyte GmbH"': 1210.83, '"Paperhill Office Supplies"': 454.11, '"Kestrel Logistics SRL"': 1544.40}
+    assert Invoices().grade(Trace(totals=got)).success

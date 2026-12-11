@@ -5,3 +5,7 @@ __pycache__/
 dist/
 *.db
 .pytest_cache/
+.env
+.env.*
+!.env.example
+evals/results/

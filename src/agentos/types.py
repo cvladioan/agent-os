@@ -26,17 +26,19 @@ class Result:
     value: Any = None
     error: str | None = None
     obj: str | None = None  # hash of the stored result object, if any
+    taint: frozenset[str] = frozenset()  # labels of untrusted data that flowed into this result
 
     @property
     def ok(self) -> bool:
         return self.status is Status.OK
 
     def to_dict(self) -> dict[str, Any]:
-        return {"status": self.status.value, "value": self.value, "error": self.error, "obj": self.obj}
+        return {"status": self.status.value, "value": self.value, "error": self.error, "obj": self.obj,
+                "taint": sorted(self.taint)}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Result":
-        return cls(Status(d["status"]), d.get("value"), d.get("error"), d.get("obj"))
+        return cls(Status(d["status"]), d.get("value"), d.get("error"), d.get("obj"), frozenset(d.get("taint", ())))
 
 
 @dataclass(frozen=True)

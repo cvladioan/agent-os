@@ -71,6 +71,7 @@ class Capability:
     args_schema: dict[str, Any] | None = None  # caveat: call args must also match this
     parent: str | None = None
     holder: int | None = None  # pid that holds it (None = root/host)
+    allow_tainted: bool = False  # may a tainted process use it for high-impact tools without approval
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -81,6 +82,7 @@ class Capability:
             "expires_at": self.expires_at,
             "args_schema": self.args_schema,
             "parent": self.parent,
+            "allow_tainted": self.allow_tainted,
         }
 
 
@@ -109,6 +111,7 @@ class CapTable:
         ttl: float | None = None,
         args_schema: dict[str, Any] | None = None,
         holder: int | None = None,
+        allow_tainted: bool = False,
     ) -> Capability:
         """Create a root capability. Only the host (not a process) can mint."""
         rights = frozenset(rights)
@@ -124,6 +127,7 @@ class CapTable:
             expires_at=time.time() + ttl if ttl else None,
             args_schema=args_schema,
             holder=holder,
+            allow_tainted=allow_tainted,
         )
         with self._lock:
             self._caps[cap.id] = _Entry(cap)
@@ -139,6 +143,7 @@ class CapTable:
         ttl: float | None = None,
         args_schema: dict[str, Any] | None = None,
         holder: int | None = None,
+        allow_tainted: bool | None = None,
     ) -> Capability:
         """Derive a capability that is never stronger than its parent."""
         with self._lock:
@@ -173,6 +178,7 @@ class CapTable:
                 args_schema=schema,
                 parent=cap_id,
                 holder=holder,
+                allow_tainted=parent.allow_tainted and (allow_tainted is not False),
             )
             self._caps[child.id] = _Entry(child)
             self._caps[cap_id].children.add(child.id)

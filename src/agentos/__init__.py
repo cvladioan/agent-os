@@ -1,5 +1,6 @@
 """agentos: agents as processes on a small, model-free kernel."""
 
+from .approval import Decision, DenyAll, PolicyApprover, QueueApprover, Request
 from .budget import Account, Budget, BudgetExceeded
 from .caps import Capability, CapTable, covers, match
 from .drivers import Driver, FunctionDriver, MCPDriver
@@ -13,6 +14,11 @@ from .supervisor import Child, Report, Supervisor
 from .types import KernelError, Message, ModelReply, Result, Status, ToolCall
 
 __all__ = [
+    "Decision",
+    "DenyAll",
+    "PolicyApprover",
+    "QueueApprover",
+    "Request",
     "Account",
     "Budget",
     "BudgetExceeded",

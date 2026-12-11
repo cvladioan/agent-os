@@ -28,8 +28,8 @@ checks, executes and logs them.
 | 2 | Syscall boundary and capabilities, tool drivers (Python functions, MCP servers) under `/tools` | done |
 | 3 | Typed channels and the pipe DSL (`each`, `filter`, `tee`) | done |
 | 4 | Budgets, signals, supervisors | done |
-| 5 | Taint tracking and escalation | next |
-| 6 | Pager | planned |
+| 5 | Taint tracking and escalation | done |
+| 6 | Pager | next |
 | 7 | Planner-as-shell | planned |
 | 8 | Distribution (A2A, signed capabilities) | planned |
 
@@ -40,6 +40,7 @@ pip install -e ".[dev]"
 pytest -q
 python examples/hello.py            # scripted model, no network
 python examples/support_inbox.py    # the design doc's pipeline, mocked mail
+python examples/approval_cli.py     # approve or deny sends from a tainted agent
 pip install -e ".[anthropic]"
 python examples/hello.py --claude   # real Claude: run `ant auth login` or set ANTHROPIC_API_KEY first
 ```
@@ -143,6 +144,28 @@ report.escalation  # why it gave up and the last failure
 - `Supervisor` is userland: OTP-style `permanent`/`transient`/`temporary` children,
   `one_for_one`/`one_for_all`, restart intensity limits, exponential backoff, escalation.
 
+## Taint and escalation
+
+```python
+from agentos import QueueApprover
+
+# What fetch returns is untrusted; send is high-impact.
+kernel.mount("/tools/mail", mail, taint={"fetch": ["email"]}, high_impact=["send"])
+kernel.approver = approver = QueueApprover(timeout=300)   # your review UI calls approve()/deny()
+```
+
+- Labels flow forward: a process that reads tainted data (a tool result, an object, a channel
+  message, a child's result) becomes tainted; what it writes, sends, spawns and returns
+  carries the labels. Pipelines carry taint per item (`result.taints`).
+- A tainted process calling a high-impact tool is escalated to the approver and blocks until
+  it decides. The default approver denies. A capability minted with `allow_tainted=True`
+  (ideally with an argument caveat, e.g. only `@acme.test` recipients) is pre-approved.
+- The `escalate` syscall lets a process ask for a capability it lacks; an approval mints a
+  narrow one (one use by default).
+- Approvers: `DenyAll` (default), `PolicyApprover(fn)`, `QueueApprover` (for humans).
+  Try `python examples/approval_cli.py`.
+- Replay reuses recorded decisions, so it never asks a human twice.
+
 ## Layout
 
 ```
@@ -158,6 +181,7 @@ src/agentos/
   pipe.py     pipeline DSL: source, call_source, each, map, filter, call, tee
   budget.py   inherited budget accounts (tokens, tool calls, spawns, wall time, depth)
   supervisor.py  OTP-style supervisors
+  approval.py approval requests, decisions, approvers
 ```
 
 ## Invariants (enforced as phases land)

@@ -26,8 +26,8 @@ checks, executes and logs them.
 |-------|-------|-------|
 | 1 | Kernel skeleton: object store + event log on SQLite, spawn / wait / exit, process loop, replay | done |
 | 2 | Syscall boundary and capabilities, tool drivers (Python functions, MCP servers) under `/tools` | done |
-| 3 | Typed channels and the pipe DSL (`each`, `filter`, `tee`) | next |
-| 4 | Budgets, signals, supervisors | planned |
+| 3 | Typed channels and the pipe DSL (`each`, `filter`, `tee`) | done |
+| 4 | Budgets, signals, supervisors | next |
 | 5 | Taint tracking and escalation | planned |
 | 6 | Pager | planned |
 | 7 | Planner-as-shell | planned |
@@ -39,6 +39,7 @@ checks, executes and logs them.
 pip install -e ".[dev]"
 pytest -q
 python examples/hello.py            # scripted model, no network
+python examples/support_inbox.py    # the design doc's pipeline, mocked mail
 pip install -e ".[anthropic]"
 python examples/hello.py --claude   # real Claude: run `ant auth login` or set ANTHROPIC_API_KEY first
 ```
@@ -86,6 +87,33 @@ kernel.spawn(spec, input, caps=[cap])
 - Patterns: `*` matches one path segment, a trailing `**` matches any remainder.
 - Replay substitutes recorded tool results, so replaying a run never re-invokes a driver.
 
+## Pipelines
+
+```python
+from agentos.pipe import call, call_source, each, filter, tee
+
+inbox = (
+    call_source("/tools/mail/fetch", {}, caps=[mail_fetch])
+    | each(extract)                                  # Email -> BugReport | null, holds no caps
+    | filter(".is_bug")
+    | each(dedupe, caps=[read_ticket_index])
+    | filter(".is_bug")
+    | tee(each(draft_reply, caps=[write_drafts]))    # drafts only, never send
+    | call("/tools/jira/create", lambda r: {"project": "SUP", "title": r["title"]}, caps=[jira_sup_20])
+)
+result = inbox.run(kernel)   # result.outputs, result.branches, result.errors
+```
+
+- Stages run concurrently, joined by kernel channels (`/chan/...`) that are typed with the
+  upstream stage's output schema and bounded for backpressure.
+- `each` spawns one process per item; `call` invokes a tool through the same capability check
+  with no model; `map`/`filter` are deterministic. A bad item is reported in `result.errors`
+  and never stops the stream.
+- Processes can also talk over channels directly with the `send` / `recv` syscalls, which need
+  `write` / `read` capabilities on the channel path.
+- Full runnable version of the design doc's example, including a prompt-injection email:
+  `python examples/support_inbox.py`.
+
 ## Layout
 
 ```
@@ -97,6 +125,8 @@ src/agentos/
   caps.py     capability table: mint, attenuate, authorize, revoke; path patterns
   drivers.py  Driver protocol; FunctionDriver, MCPDriver (stdio)
   kernel.py   process table, process loop, syscalls, capability checks, replay
+  channels.py typed, bounded channels
+  pipe.py     pipeline DSL: source, call_source, each, map, filter, call, tee
 ```
 
 ## Invariants (enforced as phases land)

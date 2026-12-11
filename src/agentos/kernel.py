@@ -7,16 +7,19 @@ The model never touches the world directly.
 
 from __future__ import annotations
 
+import collections
 import itertools
 import re
 import json
 import threading
+import time
 import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
 import jsonschema
 
+from .budget import Account, Budget, BudgetExceeded
 from .caps import Capability, CapTable
 from .channels import CLOSED, Channel
 from .drivers import Driver
@@ -34,6 +37,9 @@ def tool_name(path: str) -> str:
     if not _NAME_OK.match(name):
         raise ValueError(f"tool path {path!r} does not map to a valid tool name")
     return name
+
+
+SIGNALS = ("TERM", "STOP", "CONT", "STEER")
 
 
 class _Exit(Exception):
@@ -67,6 +73,11 @@ class Process:
     children: set[int] = field(default_factory=set)
     tool_views: dict[str, str] = field(default_factory=dict)  # model-facing name -> tool path
     recorded_tool_results: list[Any] | None = None  # set during replay: drivers are not re-invoked
+    account: Account | None = None
+    depth: int = 0
+    term: bool = False
+    running: threading.Event = field(default_factory=threading.Event)  # cleared while STOPped
+    steers: collections.deque = field(default_factory=collections.deque)
     context: list[Message] = field(default_factory=list)
     result: Result | None = None
     done: threading.Event = field(default_factory=threading.Event)
@@ -74,7 +85,9 @@ class Process:
 
     @property
     def status(self) -> str:
-        return "exited" if self.done.is_set() else "running"
+        if self.done.is_set():
+            return "exited"
+        return "running" if self.running.is_set() else "stopped"
 
 
 class Kernel:
@@ -185,7 +198,11 @@ class Kernel:
                 "caps": {"type": "array", "items": {"type": "object", "properties": {
                     "cap": {"type": "string"}, "rights": {"type": "array", "items": {"type": "string"}},
                     "pattern": {"type": "string"}, "max_calls": {"type": "integer", "minimum": 0}},
-                    "required": ["cap"], "additionalProperties": False}}},
+                    "required": ["cap"], "additionalProperties": False}},
+                "budget": {"type": "object", "properties": {
+                    "tokens": {"type": "integer", "minimum": 0}, "tool_calls": {"type": "integer", "minimum": 0},
+                    "spawns": {"type": "integer", "minimum": 0}, "wall_seconds": {"type": "number", "minimum": 0},
+                    "max_depth": {"type": "integer", "minimum": 0}}, "additionalProperties": False}},
              "required": ["spec"], "additionalProperties": False},
             self._sys_spawn))
         self.register_syscall(Syscall(
@@ -203,6 +220,16 @@ class Kernel:
              "required": ["chan"], "additionalProperties": False},
             self._sys_recv))
         self.register_syscall(Syscall(
+            "signal", "Send a signal to one of your children: TERM, STOP, CONT, or STEER with a message.",
+            {"type": "object", "properties": {"pid": {"type": "integer"}, "sig": {"enum": list(SIGNALS)},
+                                              "msg": {"type": "string"}},
+             "required": ["pid", "sig"], "additionalProperties": False},
+            self._sys_signal))
+        self.register_syscall(Syscall(
+            "budget", "Show your budget: limits, what you have used, and what is left.",
+            {"type": "object", "properties": {}, "additionalProperties": False},
+            lambda proc, args: proc.account.snapshot() if proc.account else {}))
+        self.register_syscall(Syscall(
             "caps", "List the capabilities you hold.",
             {"type": "object", "properties": {}, "additionalProperties": False},
             self._sys_caps))
@@ -216,13 +243,18 @@ class Kernel:
         caps: Sequence[Capability | str] = (),
         parent: int | None = None,
         model: Model | None = None,
+        budget: Budget | None = None,
         _recorded_tool_results: list[Any] | None = None,
     ) -> int:
         """Start a process from a spec (object, hash or path). Returns its pid.
 
         Called by the host, `caps` may be any capabilities. The process gets its
         own derived copy of each, so revoking one process never affects another,
-        and everything it held is revoked when it exits."""
+        and everything it held is revoked when it exits.
+
+        `budget` limits tokens, tool calls, spawns, wall time and spawn depth.
+        A child's budget is carved out of its parent's remaining allowance and
+        everything it spends is charged to its ancestors too."""
         if isinstance(spec, str):
             spec = Spec.load(self.store, spec)
         if spec.input_schema is not None:
@@ -235,20 +267,36 @@ class Kernel:
         mdl = model or self.models.get(spec.model)
         if mdl is None:
             raise KernelError(f"no model registered as {spec.model!r}")
+        parent_proc = self.procs.get(parent) if parent is not None else None
+        if parent_proc is not None and parent_proc.account is not None:
+            pacct = parent_proc.account
+            depth_left = pacct.depth_left()
+            if depth_left is not None and depth_left < 1:
+                raise KernelError("spawn depth limit reached")
+            left = pacct.remaining("spawns")
+            if left is not None and left < 1:
+                raise KernelError("spawn budget exhausted")
         with self._lock:
             pid = next(self._pids)
             proc = Process(pid, parent, spec, spec_hash, input, input_hash, mdl)
             proc.recorded_tool_results = _recorded_tool_results
+            proc.running.set()
+            if parent_proc is not None and parent_proc.account is not None:
+                parent_proc.account.charge("spawns", 1)
+                proc.account = parent_proc.account.child(pid, budget)
+                proc.depth = parent_proc.depth + 1
+            else:
+                proc.account = Account.root(pid, budget)
             self.procs[pid] = proc
-            if parent is not None and parent in self.procs:
-                self.procs[parent].children.add(pid)
+            if parent_proc is not None:
+                parent_proc.children.add(pid)
         for c in caps:
             cid = c.id if isinstance(c, Capability) else c
             proc.caps.append(self.caps.attenuate(cid, holder=pid).id)
         proc.tool_views = self._tool_views(proc)
         self.store.log(
             "spawn", pid, parent=parent, spec=spec_hash, input=input_hash, model=mdl.name,
-            caps=[self.caps.get(c).describe() for c in proc.caps],
+            caps=[self.caps.get(c).describe() for c in proc.caps], budget=proc.account.limits.to_dict(),
         )
         proc.thread = threading.Thread(target=self._run, args=(proc,), name=f"proc-{pid}", daemon=True)
         proc.thread.start()
@@ -264,6 +312,46 @@ class Kernel:
     def run(self, spec: Spec | str, input: Any = None, **kw: Any) -> Result:
         """spawn + wait."""
         return self.wait(self.spawn(spec, input, **kw))
+
+    def signal(self, pid: int, sig: str, msg: str | None = None, *, sender: int | None = None) -> None:
+        """Deliver a signal. Signals take effect between turns, never mid-call.
+
+        TERM ends the process (status killed) and, with it, its children.
+        STOP pauses it before its next turn; CONT resumes. STEER(msg) adds a
+        steering message to its context before its next turn."""
+        if sig not in SIGNALS:
+            raise KernelError(f"unknown signal {sig}")
+        proc = self._proc(pid)
+        if proc.done.is_set():
+            return
+        self.store.log("signal", pid, sig=sig, msg=msg, sender=sender)
+        if sig == "TERM":
+            proc.term = True
+            proc.running.set()  # wake a stopped process so it can die
+        elif sig == "STOP":
+            proc.running.clear()
+        elif sig == "CONT":
+            proc.running.set()
+        elif sig == "STEER":
+            if not msg:
+                raise KernelError("STEER needs a message")
+            proc.steers.append((sender, msg))
+
+    def _deliver(self, proc: Process) -> None:
+        """Turn boundary: act on pending signals and check the budget."""
+        while not proc.running.is_set() and not proc.term:
+            proc.running.wait(0.05)
+        if proc.term:
+            raise _Exit(Result(Status.KILLED, error="terminated by signal"))
+        while proc.steers:
+            sender, msg = proc.steers.popleft()
+            who = "host" if sender is None else f"pid {sender}"
+            proc.context.append(Message("user", f"[steering from {who}] {msg}"))
+        assert proc.account is not None
+        proc.account.check()
+        left = proc.account.remaining("tokens")
+        if left is not None and left <= 0:
+            raise BudgetExceeded("tokens", 0, -left, proc.pid)
 
     def _proc(self, pid: int) -> Process:
         try:
@@ -288,9 +376,22 @@ class Kernel:
             _, t = self.resolve_tool(path)
             tools.append(ToolDef(name, f"{t.description} (tool {path})", t.input_schema))
         system = _system_prompt(spec)
+        try:
+            return self._turns(proc, system, tools)
+        except _Exit as e:
+            return e.result
+        except BudgetExceeded as e:
+            self.store.log("budget_exceeded", proc.pid, budget=e.kind, limit=e.limit, used=e.used, owner=e.owner)
+            return Result(Status.BUDGET_EXCEEDED, value={"kind": e.kind, "limit": e.limit, "used": e.used}, error=str(e))
+
+    def _turns(self, proc: Process, system: str, tools: list[ToolDef]) -> Result:
+        spec = proc.spec
+        assert proc.account is not None
         for turn in range(spec.max_turns):
+            self._deliver(proc)
             reply = proc.model.complete(system, list(proc.context), tools)
             self.store.log("model_reply", proc.pid, turn=turn, reply=reply.to_dict())
+            proc.account.charge("tokens", reply.usage.get("input_tokens", 0) + reply.usage.get("output_tokens", 0))
             proc.context.append(Message("assistant", reply.text, reply.tool_calls, raw=reply.raw))
             if not reply.tool_calls:
                 # Plain text with no schema is an implicit exit; otherwise ask for exit.
@@ -300,13 +401,11 @@ class Kernel:
                     Message("user", "Call the exit tool with a result matching the output schema to finish.")
                 )
                 continue
-            try:
-                for call in reply.tool_calls:
-                    out = self.dispatch(proc, call)
-                    proc.context.append(Message("tool", out, tool_call_id=call.id))
-            except _Exit as e:
-                return e.result
-        return Result(Status.BUDGET_EXCEEDED, error=f"max_turns ({spec.max_turns}) reached")
+            for call in reply.tool_calls:
+                out = self.dispatch(proc, call)
+                proc.context.append(Message("tool", out, tool_call_id=call.id))
+        return Result(Status.BUDGET_EXCEEDED, value={"kind": "turns", "limit": spec.max_turns},
+                      error=f"max_turns ({spec.max_turns}) reached")
 
     def dispatch(self, proc: Process, call: ToolCall) -> str:
         """Validate, check, execute and log one proposed syscall. Returns the text fed back to the model.
@@ -321,6 +420,8 @@ class Kernel:
         if sc is None or (name != "exit" and name not in proc.spec.tools and call.name not in proc.tool_views):
             self.store.log("syscall", proc.pid, name=call.name, args=call.args, ok=False, error="no such syscall")
             return _err(f"no such syscall: {call.name}")
+        if name != "exit" and proc.account is not None:
+            proc.account.charge("tool_calls", 1)  # raises BudgetExceeded, which ends the process
         try:
             jsonschema.validate(args, sc.input_schema)
             value = sc.handler(proc, args)
@@ -361,6 +462,10 @@ class Kernel:
             )
             result = Result(result.status, result.value, result.error, h)
         proc.result = result
+        for child in list(proc.children):
+            c = self.procs.get(child)
+            if c is not None and not c.done.is_set():
+                self.signal(child, "TERM", sender=proc.pid)
         for cid in proc.caps:
             self.caps.revoke(cid)
         self.store.log("exit", proc.pid, result=result.to_dict())
@@ -441,10 +546,18 @@ class Kernel:
     def _sys_recv(self, proc: Process, args: dict[str, Any]) -> Any:
         ch = self._chan(args["chan"])
         self.caps.authorize(proc.caps, "read", ch.path)
-        try:
-            msg = ch.recv(args.get("timeout"))
-        except TimeoutError:
-            return {"timeout": True}
+        timeout = args.get("timeout")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:  # poll so that a blocked recv stays interruptible by TERM
+            if proc.term:
+                raise _Exit(Result(Status.KILLED, error="terminated by signal"))
+            step = 0.05 if deadline is None else max(0.0, min(0.05, deadline - time.monotonic()))
+            try:
+                msg = ch.recv(step)
+                break
+            except TimeoutError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return {"timeout": True}
         return {"closed": True} if msg is CLOSED else {"msg": msg}
 
     def _sys_spawn(self, proc: Process, args: dict[str, Any]) -> Any:
@@ -461,7 +574,8 @@ class Kernel:
                     raise KernelError(f"you do not hold {req['cap']}")
                 child_caps.append(self.caps.attenuate(
                     req["cap"], rights=req.get("rights"), pattern=req.get("pattern"), max_calls=req.get("max_calls")))
-            pid = self.spawn(spec, args.get("input"), caps=child_caps, parent=proc.pid)
+            pid = self.spawn(spec, args.get("input"), caps=child_caps, parent=proc.pid,
+                             budget=Budget.from_dict(args.get("budget")))
         except Exception:
             # the narrowed carriers stay live only while a child depends on them
             for c in child_caps:
@@ -473,7 +587,17 @@ class Kernel:
         pid = args["pid"]
         if pid not in proc.children:
             raise KernelError(f"pid {pid} is not your child")
+        child = self.procs[pid]
+        while not child.done.wait(0.05):
+            if proc.term:  # a blocked wait is interruptible by TERM
+                raise _Exit(Result(Status.KILLED, error="terminated by signal"))
         return self.wait(pid).to_dict()
+
+    def _sys_signal(self, proc: Process, args: dict[str, Any]) -> Any:
+        if args["pid"] not in proc.children:
+            raise KernelError(f"pid {args['pid']} is not your child")
+        self.signal(args["pid"], args["sig"], args.get("msg"), sender=proc.pid)
+        return {"ok": True}
 
     def _sys_caps(self, proc: Process, args: dict[str, Any]) -> Any:
         return [self.caps.get(c).describe() for c in proc.caps if self.caps.is_live(c)]
@@ -500,7 +624,8 @@ class Kernel:
         ]
         tool_results = [self.store.get(e.data["hash"]).body for e in self.store.events(pid=pid, kind="call_result")]
         return self.run(
-            spec, input_, caps=caps, model=ReplayModel(self.recorded_replies(pid)), _recorded_tool_results=tool_results
+            spec, input_, caps=caps, model=ReplayModel(self.recorded_replies(pid)),
+            budget=Budget.from_dict(spawn.data.get("budget")), _recorded_tool_results=tool_results,
         )
 
 

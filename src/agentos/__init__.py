@@ -1,5 +1,6 @@
 """agentos: agents as processes on a small, model-free kernel."""
 
+from .budget import Account, Budget, BudgetExceeded
 from .caps import Capability, CapTable, covers, match
 from .drivers import Driver, FunctionDriver, MCPDriver
 from .kernel import Kernel, Process, Syscall, tool_name
@@ -8,9 +9,16 @@ from .models import AnthropicModel, FunctionModel, Model, ReplayModel, ScriptedM
 from .pipe import Pipeline, PipelineResult, call, call_source, each, source, tee
 from .spec import Spec
 from .store import Store
+from .supervisor import Child, Report, Supervisor
 from .types import KernelError, Message, ModelReply, Result, Status, ToolCall
 
 __all__ = [
+    "Account",
+    "Budget",
+    "BudgetExceeded",
+    "Child",
+    "Report",
+    "Supervisor",
     "CLOSED",
     "CapTable",
     "Channel",

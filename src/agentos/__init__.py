@@ -6,6 +6,7 @@ from .caps import Capability, CapTable, covers, match
 from .drivers import Driver, FunctionDriver, MCPDriver
 from .kernel import Kernel, Process, Syscall, tool_name
 from .channels import CLOSED, Channel
+from .openai_compat import OpenAIEmbeddings, OpenAIModel
 from .models import AnthropicModel, FunctionModel, Model, ReplayModel, ScriptedModel, ToolDef, exit_tool_reply
 from .pipe import Pipeline, PipelineResult, call, call_source, each, source, tee
 from .spec import Spec
@@ -44,6 +45,8 @@ __all__ = [
     "match",
     "tool_name",
     "AnthropicModel",
+    "OpenAIModel",
+    "OpenAIEmbeddings",
     "Kernel",
     "KernelError",
     "Message",
